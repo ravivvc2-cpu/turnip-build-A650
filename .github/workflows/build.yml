@@ -1,4 +1,4 @@
-name: Build Turnip A650
+name: Build Turnip A610 (Android 10+)
 
 on:
   workflow_dispatch:
@@ -11,7 +11,10 @@ on:
         default: ""
       driver_name:
         description: "Nome do driver (aparece no launcher)"
-        default: "Turnip-A650-Stable"
+        default: "Turnip-A610-Compat"
+      android_api:
+        description: "API minima do Android (29 = Android 10, 30 = Android 11). Se o Mesa reclamar, tente 30"
+        default: "29"
 
 jobs:
   build:
@@ -21,6 +24,7 @@ jobs:
       MESA_REF: ${{ inputs.mesa_ref }}
       CHERRY_PICKS: ${{ inputs.cherry_picks }}
       DRIVER_NAME: ${{ inputs.driver_name }}
+      ANDROID_API: ${{ inputs.android_api }}
     steps:
       - name: Baixar este repositorio (para a pasta patches/)
         uses: actions/checkout@v4
@@ -72,7 +76,7 @@ jobs:
           git clone --depth 1 --branch R_2_6_4 https://github.com/libexpat/libexpat.git expat-src
           cmake -S expat-src/expat -B expat-build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-30 \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$ANDROID_API \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
             -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF \
@@ -89,8 +93,8 @@ jobs:
           cat > mesa/android-aarch64.txt <<EOT
           [binaries]
           ar = '$BIN/llvm-ar'
-          c = ['$BIN/aarch64-linux-android34-clang']
-          cpp = ['$BIN/aarch64-linux-android34-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
+          c = ['$BIN/aarch64-linux-android${ANDROID_API}-clang']
+          cpp = ['$BIN/aarch64-linux-android${ANDROID_API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
@@ -109,7 +113,7 @@ jobs:
           cd mesa
           meson setup build --cross-file android-aarch64.txt \
             -Dbuildtype=release -Dstrip=true \
-            -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true \
+            -Dplatforms=android -Dplatform-sdk-version=$ANDROID_API -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
             -Dzstd=disabled \
             -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
@@ -130,6 +134,8 @@ jobs:
           "$BIN/llvm-readelf" -h "$SO" | grep -E "Class:.*ELF64"
           "$BIN/llvm-readelf" -h "$SO" | grep -E "Machine:.*AArch64"
           "$BIN/llvm-nm" -D --defined-only "$SO" | grep -w HMI
+          echo "=== bibliotecas que o .so exige (NEEDED) ==="
+          "$BIN/llvm-readelf" -d "$SO" | grep NEEDED
           ls -l "$SO"
 
       - name: Empacotar
@@ -140,12 +146,12 @@ jobs:
           {
             "schemaVersion": 1,
             "name": "${DRIVER_NAME} ${MESA_VER} (${MESA_HASH})",
-            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH}",
+            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH} (API ${ANDROID_API})",
             "author": "build proprio",
             "packageVersion": "1",
             "vendor": "Mesa",
             "driverVersion": "${MESA_VER}-${MESA_HASH}",
-            "minApi": 30,
+            "minApi": ${ANDROID_API},
             "libraryName": "libvulkan_freedreno.so"
           }
           EOT
