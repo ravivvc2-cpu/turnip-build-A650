@@ -1,0 +1,104 @@
+name: Build Turnip A650
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Versao do Mesa: main, ou uma tag como mesa-25.0.0, ou um commit"
+        default: "main"
+      cherry_picks:
+        description: "Commits extras do Mesa para aplicar (separados por espaco). Pode deixar vazio"
+        default: ""
+      driver_name:
+        description: "Nome do driver (aparece no launcher)"
+        default: "Turnip-A650"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential meson ninja-build pkg-config git zip \
+            python3-mako python3-yaml python3-ply bison flex glslang-tools \
+            libexpat1-dev zlib1g-dev spirv-tools llvm-dev libclang-dev libclc-dev \
+            libllvmspirvlib-dev
+
+      - name: Instalar NDK do Android
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Baixar o Mesa
+        run: |
+          git clone --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git
+          cd mesa
+          git checkout "${{ inputs.mesa_ref }}"
+          for c in ${{ inputs.cherry_picks }}; do
+            git -c user.name=ci -c user.email=ci@example.com cherry-pick "$c"
+          done
+          echo "MESA_VER=$(cat VERSION)" >> $GITHUB_ENV
+          echo "MESA_HASH=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+
+      - name: Criar arquivo de cross-compile
+        run: |
+          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > mesa/android-aarch64.txt <<EOT
+          [binaries]
+          ar = '$BIN/llvm-ar'
+          c = ['$BIN/aarch64-linux-android34-clang']
+          cpp = ['$BIN/aarch64-linux-android34-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$BIN/llvm-strip'
+          pkg-config = ['/usr/bin/pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOT
+          sed -i 's/^          //' mesa/android-aarch64.txt
+
+      - name: Configurar e compilar
+        run: |
+          cd mesa
+          meson setup build --cross-file android-aarch64.txt \
+            -Dbuildtype=release -Dstrip=true \
+            -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true \
+            -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+            -Dvulkan-beta=true -Degl=disabled -Dgbm=disabled -Dglx=disabled \
+            -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
+          ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so
+
+      - name: Empacotar
+        run: |
+          mkdir pkg
+          cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/
+          cat > pkg/meta.json <<EOT
+          {
+            "schemaVersion": 1,
+            "name": "${{ inputs.driver_name }} ${MESA_VER} (${MESA_HASH})",
+            "description": "Mesa ${MESA_VER} ref ${{ inputs.mesa_ref }} commit ${MESA_HASH}",
+            "author": "build proprio",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "${MESA_VER}-${MESA_HASH}",
+            "minApi": 30,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOT
+          sed -i 's/^          //' pkg/meta.json
+          cd pkg && zip -r ../${{ inputs.driver_name }}-${MESA_HASH}.zip .
+
+      - name: Enviar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.driver_name }}-${{ env.MESA_HASH }}
+          path: "*.zip"
+          
