@@ -4,20 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       mesa_ref:
-        description: "Versao do Mesa: main, ou uma tag como mesa-25.0.0, ou um commit"
-        default: "main"
+        description: "Versao do Mesa: tag estavel (ex: mesa-26.0.8), branch, ou commit. Evite 'main'"
+        default: "mesa-26.0.8"
       cherry_picks:
         description: "Commits extras do Mesa para aplicar (separados por espaco). Pode deixar vazio"
         default: ""
       driver_name:
         description: "Nome do driver (aparece no launcher)"
-        default: "Turnip-A650"
+        default: "Turnip-A650-Stable"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      MESA_REF: ${{ inputs.mesa_ref }}
+      CHERRY_PICKS: ${{ inputs.cherry_picks }}
+      DRIVER_NAME: ${{ inputs.driver_name }}
     steps:
+      - name: Baixar este repositorio (para a pasta patches/)
+        uses: actions/checkout@v4
+
       - name: Instalar dependencias
         run: |
           sudo apt-get update
@@ -38,12 +45,24 @@ jobs:
         run: |
           git clone --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git
           cd mesa
-          git checkout "${{ inputs.mesa_ref }}"
-          for c in ${{ inputs.cherry_picks }}; do
+          git checkout "$MESA_REF"
+          for c in $CHERRY_PICKS; do
             git -c user.name=ci -c user.email=ci@example.com cherry-pick "$c"
           done
           echo "MESA_VER=$(cat VERSION)" >> $GITHUB_ENV
           echo "MESA_HASH=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
+
+      - name: Aplicar patches da pasta patches/ (se existir)
+        run: |
+          shopt -s nullglob
+          n=0
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            echo ">> aplicando $(basename "$p")"
+            git -C mesa apply --check "$p"
+            git -C mesa apply "$p"
+            n=$((n+1))
+          done
+          echo "Patches aplicados: $n"
 
       - name: Compilar expat para Android (Mesa precisa dele)
         continue-on-error: true
@@ -94,7 +113,7 @@ jobs:
             -Dandroid-libbacktrace=disabled \
             -Dzstd=disabled \
             -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
-            -Dvulkan-beta=true -Degl=disabled -Dgbm=disabled -Dglx=disabled \
+            -Degl=disabled -Dgbm=disabled -Dglx=disabled \
             -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
           set -o pipefail
           ninja -k 0 -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tee ninja.log || {
@@ -103,6 +122,16 @@ jobs:
             exit 1
           }
 
+      - name: Verificar o .so (barra build quebrado antes de empacotar)
+        run: |
+          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SO=mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so
+          test -s "$SO"
+          "$BIN/llvm-readelf" -h "$SO" | grep -E "Class:.*ELF64"
+          "$BIN/llvm-readelf" -h "$SO" | grep -E "Machine:.*AArch64"
+          "$BIN/llvm-nm" -D --defined-only "$SO" | grep -w HMI
+          ls -l "$SO"
+
       - name: Empacotar
         run: |
           mkdir pkg
@@ -110,8 +139,8 @@ jobs:
           cat > pkg/meta.json <<EOT
           {
             "schemaVersion": 1,
-            "name": "${{ inputs.driver_name }} ${MESA_VER} (${MESA_HASH})",
-            "description": "Mesa ${MESA_VER} ref ${{ inputs.mesa_ref }} commit ${MESA_HASH}",
+            "name": "${DRIVER_NAME} ${MESA_VER} (${MESA_HASH})",
+            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH}",
             "author": "build proprio",
             "packageVersion": "1",
             "vendor": "Mesa",
@@ -121,7 +150,7 @@ jobs:
           }
           EOT
           sed -i 's/^          //' pkg/meta.json
-          cd pkg && zip -r ../${{ inputs.driver_name }}-${MESA_HASH}.zip .
+          cd pkg && zip -r ../${DRIVER_NAME}-${MESA_HASH}.zip .
 
       - name: Enviar resultado
         uses: actions/upload-artifact@v4
