@@ -21,10 +21,12 @@ jobs:
       - name: Instalar dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential meson ninja-build pkg-config git zip \
+          sudo apt-get install -y build-essential ninja-build pkg-config git zip \
             python3-mako python3-yaml python3-ply bison flex glslang-tools \
             libexpat1-dev zlib1g-dev spirv-tools llvm-dev libclang-dev libclc-18-dev \
             libllvmspirvlib-18-dev
+          sudo pip3 install --break-system-packages --upgrade meson
+          meson --version
 
       - name: Instalar NDK do Android
         id: ndk
