@@ -71,7 +71,7 @@ jobs:
           [binaries]
           ar = '$BIN/llvm-ar'
           c = ['$BIN/aarch64-linux-android34-clang']
-          cpp = ['$BIN/aarch64-linux-android34-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          cpp = ['$BIN/aarch64-linux-android34-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
@@ -96,7 +96,12 @@ jobs:
             -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
             -Dvulkan-beta=true -Degl=disabled -Dgbm=disabled -Dglx=disabled \
             -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
-          ninja -C build src/freedreno/vulkan/libvulkan_freedreno.so
+          set -o pipefail
+          ninja -k 0 -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tee ninja.log || {
+            echo "=========== RESUMO DOS ERROS ==========="
+            grep -E "error:|FAILED:|undefined symbol|cannot find" ninja.log | cut -c1-250 | sort -u | head -40
+            exit 1
+          }
 
       - name: Empacotar
         run: |
