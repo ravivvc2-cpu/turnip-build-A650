@@ -48,6 +48,8 @@ jobs:
       - name: Criar arquivo de cross-compile
         run: |
           BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PCDIR="$HOME/emptypc"
+          mkdir -p "$PCDIR"
           cat > mesa/android-aarch64.txt <<EOT
           [binaries]
           ar = '$BIN/llvm-ar'
@@ -56,7 +58,7 @@ jobs:
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
-          pkg-config = ['/usr/bin/pkg-config']
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PCDIR', '/usr/bin/pkg-config']
 
           [host_machine]
           system = 'android'
@@ -73,6 +75,7 @@ jobs:
             -Dbuildtype=release -Dstrip=true \
             -Dplatforms=android -Dplatform-sdk-version=34 -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
+            -Dzstd=disabled \
             -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
             -Dvulkan-beta=true -Degl=disabled -Dgbm=disabled -Dglx=disabled \
             -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
