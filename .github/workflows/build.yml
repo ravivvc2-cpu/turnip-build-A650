@@ -1,29 +1,29 @@
-name: Build Turnip A610 (Android 10+)
+name: Build Turnip A650 (4 variantes de teste)
 
 on:
   workflow_dispatch:
     inputs:
-      mesa_ref:
-        description: "Versao do Mesa: tag estavel (ex: mesa-26.0.8), branch, ou commit. Evite 'main'"
-        default: "mesa-26.0.8"
-      cherry_picks:
-        description: "Commits extras do Mesa para aplicar (separados por espaco). Pode deixar vazio"
-        default: ""
-      driver_name:
-        description: "Nome do driver (aparece no launcher)"
-        default: "Turnip-A610-Compat"
       android_api:
-        description: "API minima do Android (29 = Android 10, 30 = Android 11). Se o Mesa reclamar, tente 30"
+        description: "API minima do Android (29 = Android 10, 30 = Android 11)"
         default: "29"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # cada linha gera um driver. tu_debug = opcao embutida como padrao do driver
+          - { variant: nolrz,  ref: mesa-26.0.8, tu_debug: "nolrz" }
+          - { variant: sysmem, ref: mesa-26.0.8, tu_debug: "sysmem" }
+          - { variant: noubwc, ref: mesa-26.0.8, tu_debug: "noubwc" }
+          - { variant: m2626,  ref: mesa-26.2.6, tu_debug: "" }
     env:
-      MESA_REF: ${{ inputs.mesa_ref }}
-      CHERRY_PICKS: ${{ inputs.cherry_picks }}
-      DRIVER_NAME: ${{ inputs.driver_name }}
+      MESA_REF: ${{ matrix.ref }}
+      TU_DEBUG_DEFAULT: ${{ matrix.tu_debug }}
+      DRIVER_NAME: Turnip-A650-${{ matrix.variant }}
       ANDROID_API: ${{ inputs.android_api }}
     steps:
       - name: Baixar este repositorio (para a pasta patches/)
@@ -50,9 +50,6 @@ jobs:
           git clone --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git
           cd mesa
           git checkout "$MESA_REF"
-          for c in $CHERRY_PICKS; do
-            git -c user.name=ci -c user.email=ci@example.com cherry-pick "$c"
-          done
           echo "MESA_VER=$(cat VERSION)" >> $GITHUB_ENV
           echo "MESA_HASH=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
 
@@ -85,6 +82,45 @@ jobs:
           cmake --install expat-build
           ls "$HOME/deps/lib/pkgconfig"
 
+      - name: Criar cabecalho que embute o padrao do driver
+        run: |
+          cat > "$GITHUB_WORKSPACE/force_env.h" <<'EOT'
+          #ifndef TU_FORCE_ENV_H
+          #define TU_FORCE_ENV_H
+          #ifndef _GNU_SOURCE
+          #define _GNU_SOURCE 1
+          #endif
+          #include <stdlib.h>
+          #ifdef __ANDROID__
+          #include <android/log.h>
+          #endif
+          #ifndef TU_DEFAULT_DEBUG
+          #define TU_DEFAULT_DEBUG ""
+          #endif
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          __attribute__((weak)) int tu_force_env_done;
+          #ifdef __cplusplus
+          }
+          #endif
+          __attribute__((constructor(101))) static void tu_force_env_defaults(void)
+          {
+             if (tu_force_env_done)
+                return;
+             tu_force_env_done = 1;
+             if (TU_DEFAULT_DEBUG[0])
+                setenv("TU_DEBUG", TU_DEFAULT_DEBUG, 0);
+          #ifdef __ANDROID__
+             const char *v = getenv("TU_DEBUG");
+             __android_log_print(ANDROID_LOG_INFO, "TURNIPVARIANT", "TU_DEBUG efetivo = %s", v ? v : "(vazio)");
+          #endif
+          }
+          #endif
+          EOT
+          sed -i 's/^          //' "$GITHUB_WORKSPACE/force_env.h"
+          cat "$GITHUB_WORKSPACE/force_env.h"
+
       - name: Criar arquivo de cross-compile
         run: |
           BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -100,6 +136,10 @@ jobs:
           strip = '$BIN/llvm-strip'
           pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PCDIR', '/usr/bin/pkg-config']
 
+          [built-in options]
+          c_args = ['-include', '$GITHUB_WORKSPACE/force_env.h', '-DTU_DEFAULT_DEBUG="$TU_DEBUG_DEFAULT"']
+          cpp_args = ['-include', '$GITHUB_WORKSPACE/force_env.h', '-DTU_DEFAULT_DEBUG="$TU_DEBUG_DEFAULT"']
+
           [host_machine]
           system = 'android'
           cpu_family = 'aarch64'
@@ -107,6 +147,7 @@ jobs:
           endian = 'little'
           EOT
           sed -i 's/^          //' mesa/android-aarch64.txt
+          cat mesa/android-aarch64.txt
 
       - name: Configurar e compilar
         run: |
@@ -136,6 +177,9 @@ jobs:
           "$BIN/llvm-nm" -D --defined-only "$SO" | grep -w HMI
           echo "=== bibliotecas que o .so exige (NEEDED) ==="
           "$BIN/llvm-readelf" -d "$SO" | grep NEEDED
+          echo "=== o marcador da variante esta dentro do .so? ==="
+          strings "$SO" | grep -c "TURNIPVARIANT"
+          strings "$SO" | grep -q "TURNIPVARIANT"
           ls -l "$SO"
 
       - name: Empacotar
@@ -146,7 +190,7 @@ jobs:
           {
             "schemaVersion": 1,
             "name": "${DRIVER_NAME} ${MESA_VER} (${MESA_HASH})",
-            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH} (API ${ANDROID_API})",
+            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH} TU_DEBUG padrao=[${TU_DEBUG_DEFAULT}] (API ${ANDROID_API})",
             "author": "build proprio",
             "packageVersion": "1",
             "vendor": "Mesa",
@@ -161,5 +205,5 @@ jobs:
       - name: Enviar resultado
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.driver_name }}-${{ env.MESA_HASH }}
+          name: ${{ env.DRIVER_NAME }}-${{ env.MESA_HASH }}
           path: "*.zip"
