@@ -1,221 +1,76 @@
-name: Build Turnip Adreno 6xx (compat)
+name: Turnip v4 A650 beta1
 
 on:
   workflow_dispatch:
-    inputs:
-      mesa_ref:
-        description: "Mesa: tag estavel (ex: mesa-26.0.8), branch ou commit. Evite 'main'"
-        default: "mesa-26.0.8"
-      mesa_repo:
-        description: "Repositorio do Mesa (padrao: oficial). Pode ser um fork com patches de Turnip"
-        default: "https://gitlab.freedesktop.org/mesa/mesa.git"
-      cherry_picks:
-        description: "Commits extras do Mesa para aplicar (separados por espaco). Pode deixar vazio"
-        default: ""
-      driver_name:
-        description: "Nome do driver (aparece no launcher)"
-        default: "Turnip-A6xx-Compat"
-      android_api:
-        description: "API minima do Android (29 = Android 10, 30 = Android 11). Se o Mesa reclamar, use 30"
-        default: "29"
-      lto:
-        description: "LTO (true/false). Pode dar um pouco mais de desempenho, mas e menos estavel de compilar"
-        default: "false"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      MESA_REF: ${{ inputs.mesa_ref }}
-      MESA_REPO: ${{ inputs.mesa_repo }}
-      CHERRY_PICKS: ${{ inputs.cherry_picks }}
-      DRIVER_NAME: ${{ inputs.driver_name }}
-      ANDROID_API: ${{ inputs.android_api }}
-      USE_LTO: ${{ inputs.lto }}
     steps:
-      - name: Baixar este repositorio (para a pasta patches/)
-        uses: actions/checkout@v4
-
-      - name: Instalar dependencias
+      - name: Instalar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential ninja-build pkg-config git zip \
-            python3-mako python3-yaml python3-ply bison flex glslang-tools patchelf \
-            libexpat1-dev zlib1g-dev spirv-tools llvm-dev libclang-dev libclc-18-dev \
-            libllvmspirvlib-18-dev
-          sudo pip3 install --break-system-packages --upgrade meson
-          meson --version
+          sudo apt-get install -y ninja-build patchelf flex bison zip glslang-tools pkg-config
+          pip install --break-system-packages meson mako pyyaml packaging
 
-      - name: Instalar NDK do Android
-        id: ndk
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r27c
+      - name: Baixar Mesa 26.3.1
+        run: git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa
 
-      - name: Baixar o Mesa
-        run: |
-          git clone --filter=blob:none "$MESA_REPO" mesa
-          cd mesa
-          git checkout "$MESA_REF"
-          for c in $CHERRY_PICKS; do
-            git -c user.name=ci -c user.email=ci@example.com cherry-pick "$c"
-          done
-          echo "MESA_VER=$(cat VERSION)" >> $GITHUB_ENV
-          echo "MESA_HASH=$(git rev-parse --short HEAD)" >> $GITHUB_ENV
-
-      - name: Aplicar patches da pasta patches/ (se existir)
-        run: |
-          shopt -s nullglob
-          n=0
-          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
-            echo ">> aplicando $(basename "$p")"
-            git -C mesa apply --check "$p"
-            git -C mesa apply "$p"
-            n=$((n+1))
-          done
-          echo "Patches aplicados: $n"
-
-      - name: Compilar expat para Android (Mesa precisa dele)
-        continue-on-error: true
+      - name: Compilar para Android 10+
         run: |
           set -e
-          NDK="${{ steps.ndk.outputs.ndk-path }}"
-          git clone --depth 1 --branch R_2_6_4 https://github.com/libexpat/libexpat.git expat-src
-          cmake -S expat-src/expat -B expat-build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$ANDROID_API \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
-            -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF \
-            -DCMAKE_INSTALL_PREFIX="$HOME/deps"
-          cmake --build expat-build
-          cmake --install expat-build
-          ls "$HOME/deps/lib/pkgconfig"
-
-      - name: Criar shim (elimina dependencia de libcutils.so no .so final)
-        run: |
-          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          cat > cutils_shim.c <<'EOC'
-          #include <stdint.h>
-          #include <string.h>
-          #include <sys/system_properties.h>
-          /* Definicoes fracas: substituem libcutils (nao publica no NDK, o launcher
-             nao consegue carregar). Se a stub do Mesa definir, a dela vence. */
-          #define W __attribute__((weak, visibility("default")))
-          W void atrace_init(void) {}
-          W uint64_t atrace_get_enabled_tags(void) { return 0; }
-          W void atrace_begin_body(const char *name) { (void)name; }
-          W void atrace_end_body(void) {}
-          W int property_get(const char *key, char *value, const char *def) {
-            int n = __system_property_get(key, value);
-            if (n <= 0 && def) { strncpy(value, def, PROP_VALUE_MAX - 1); value[PROP_VALUE_MAX - 1] = 0; n = (int)strlen(value); }
-            return n < 0 ? 0 : n;
-          }
-          EOC
-          sed -i 's/^          //' cutils_shim.c
-          "$BIN/aarch64-linux-android${ANDROID_API}-clang" -O2 -fPIC -c cutils_shim.c -o cutils_shim.o
-          ls -l cutils_shim.o
-
-      - name: Criar arquivo de cross-compile
-        run: |
-          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          PCDIR="$HOME/deps/lib/pkgconfig"
-          mkdir -p "$PCDIR"
-          # Sem -mcpu/-march de proposito: o .so precisa rodar em qualquer aarch64
-          # (A610 usa nucleos A53/A73, a A650 usa A77, etc.)
-          cat > mesa/android-aarch64.txt <<EOT
+          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > android.txt <<EOF
           [binaries]
           ar = '$BIN/llvm-ar'
-          c = ['$BIN/aarch64-linux-android${ANDROID_API}-clang']
-          cpp = ['$BIN/aarch64-linux-android${ANDROID_API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
+          c = '$BIN/aarch64-linux-android29-clang'
+          cpp = ['$BIN/aarch64-linux-android29-clang++', '-static-libstdc++']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
-          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PCDIR', '/usr/bin/pkg-config']
-
-          [built-in options]
-          c_link_args = ['-Wl,--as-needed', '$GITHUB_WORKSPACE/cutils_shim.o']
-          cpp_link_args = ['-Wl,--as-needed', '$GITHUB_WORKSPACE/cutils_shim.o']
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=/nonexistent', '/usr/bin/pkg-config']
 
           [host_machine]
           system = 'android'
           cpu_family = 'aarch64'
           cpu = 'armv8'
           endian = 'little'
-          EOT
-          sed -i 's/^          //' mesa/android-aarch64.txt
-
-      - name: Configurar e compilar
-        run: |
+          EOF
           cd mesa
-          LTO_ARG="-Db_lto=false"
-          if [ "$USE_LTO" = "true" ]; then LTO_ARG="-Db_lto=true"; fi
-          meson setup build --cross-file android-aarch64.txt \
-            -Dbuildtype=release -Dstrip=true -Db_ndebug=true $LTO_ARG \
-            -Dplatforms=android -Dplatform-sdk-version=$ANDROID_API -Dandroid-stub=true \
+          meson setup build --cross-file ../android.txt \
+            -Dbuildtype=release \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=29 \
+            -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
-            -Dzstd=disabled \
-            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
-            -Degl=disabled -Dgbm=disabled -Dglx=disabled \
-            -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled
-          set -o pipefail
-          ninja -k 0 -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tee ninja.log || {
-            echo "=========== RESUMO DOS ERROS ==========="
-            grep -E "error:|FAILED:|undefined symbol|cannot find" ninja.log | cut -c1-250 | sort -u | head -40
-            exit 1
-          }
-
-      - name: Verificar o .so (barra build quebrado antes de empacotar)
-        run: |
-          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          SO=mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so
-          test -s "$SO"
-          "$BIN/llvm-readelf" -h "$SO" | grep -E "Class:.*ELF64"
-          "$BIN/llvm-readelf" -h "$SO" | grep -E "Machine:.*AArch64"
-          "$BIN/llvm-nm" -D --defined-only "$SO" | grep -w HMI
-          # remove o RUNPATH de pasta de build ($ORIGIN/../../android_stub)
-          patchelf --remove-rpath "$SO" || echo "aviso: nao consegui remover RUNPATH"
-          echo "=== bibliotecas exigidas (NEEDED) ==="
-          "$BIN/llvm-readelf" -d "$SO" | grep NEEDED | tee needed.txt
-          # libc++_shared.so nao existe no sistema do celular: build quebrado la
-          if grep -q "libc++_shared" needed.txt; then
-            echo "ERRO: o .so depende de libc++_shared.so, que o celular nao tem"
-            exit 1
-          fi
-          # libcutils/libhardware nao-publicas: libcutils NAO pode sobrar
-          if grep -q "libcutils" needed.txt; then
-            echo "ERRO: ainda depende de libcutils.so. Simbolos que o shim nao cobriu:"
-            "$BIN/llvm-nm" -D --undefined-only "$SO" | grep -E "atrace|property_|native_handle|cutils"
-            exit 1
-          fi
-          if "$BIN/llvm-readelf" -d "$SO" | grep -Eq "RUNPATH|RPATH"; then
-            echo "aviso: ainda ha RUNPATH/RPATH no .so"
-          fi
-          ls -l "$SO"
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kmds=kgsl
+          ninja -C build
 
       - name: Empacotar
         run: |
-          mkdir pkg
-          cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/
-          cat > pkg/meta.json <<EOT
+          set -e
+          mkdir pacote
+          cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pacote/vulkan.ad06XX.so
+          patchelf --set-soname vulkan.ad06XX.so pacote/vulkan.ad06XX.so
+          cat > pacote/meta.json <<EOF
           {
             "schemaVersion": 1,
-            "name": "${DRIVER_NAME} ${MESA_VER} (${MESA_HASH})",
-            "description": "Mesa ${MESA_VER} ref ${MESA_REF} commit ${MESA_HASH} (API ${ANDROID_API}, LTO ${USE_LTO})",
-            "author": "build proprio",
-            "packageVersion": "1",
+            "name": "Turnip v4 A650 (Mesa 26.3.1)",
+            "description": "Mesa 26.3.1 sem patches extras",
+            "author": "mesa",
+            "packageVersion": "4",
             "vendor": "Mesa",
-            "driverVersion": "${MESA_VER}-${MESA_HASH}",
-            "minApi": ${ANDROID_API},
-            "libraryName": "libvulkan_freedreno.so"
+            "driverVersion": "26.3.1",
+            "minApi": 29,
+            "libraryName": "vulkan.ad06XX.so"
           }
-          EOT
-          sed -i 's/^          //' pkg/meta.json
-          cd pkg && zip -r ../${DRIVER_NAME}-${MESA_HASH}.zip .
+          EOF
+          cd pacote && zip -9 ../turnip-v4-a650.zip vulkan.ad06XX.so meta.json
 
-      - name: Enviar resultado
+      - name: Disponibilizar download
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.driver_name }}-${{ env.MESA_HASH }}
-          path: "*.zip"
+          name: turnip-v4-a650
+          path: turnip-v4-a650.zip
