@@ -1,34 +1,69 @@
-name: Turnip v4 A650 beta1
+name: Turnip v4 A650 beta
 
 on:
   workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Versao do Mesa (tag). Se a 26.3.1 falhar, tente mesa-26.0.8 que ja compilou antes"
+        default: "mesa-26.3.1"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MESA_REF: ${{ inputs.mesa_ref }}
+      API: "29"
     steps:
       - name: Instalar ferramentas
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build patchelf flex bison zip glslang-tools pkg-config
-          pip install --break-system-packages meson mako pyyaml packaging
+          sudo apt-get install -y ninja-build patchelf flex bison zip glslang-tools pkg-config \
+            python3-mako python3-yaml python3-ply libexpat1-dev zlib1g-dev spirv-tools
+          pip install --break-system-packages --upgrade meson mako pyyaml packaging ply
+          meson --version
 
-      - name: Baixar Mesa 26.3.1
-        run: git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa
+      - name: Instalar NDK r27c (o mesmo que ja funcionou)
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+
+      - name: Baixar Mesa
+        run: |
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          echo "MESA_VER=$(cat mesa/VERSION)" >> $GITHUB_ENV
+
+      - name: Compilar expat para Android (faltava, o Mesa exige)
+        run: |
+          set -e
+          NDK="${{ steps.ndk.outputs.ndk-path }}"
+          git clone --depth 1 --branch R_2_6_4 https://github.com/libexpat/libexpat.git expat-src
+          cmake -S expat-src/expat -B expat-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
+            -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$HOME/deps"
+          cmake --build expat-build
+          cmake --install expat-build
+          ls "$HOME/deps/lib/pkgconfig"
 
       - name: Compilar para Android 10+
         run: |
           set -e
-          BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PCDIR="$HOME/deps/lib/pkgconfig"
           cat > android.txt <<EOF
           [binaries]
           ar = '$BIN/llvm-ar'
-          c = '$BIN/aarch64-linux-android29-clang'
-          cpp = ['$BIN/aarch64-linux-android29-clang++', '-static-libstdc++']
+          c = ['$BIN/aarch64-linux-android${API}-clang']
+          cpp = ['$BIN/aarch64-linux-android${API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
-          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=/nonexistent', '/usr/bin/pkg-config']
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PCDIR', '/usr/bin/pkg-config']
 
           [host_machine]
           system = 'android'
@@ -38,15 +73,24 @@ jobs:
           EOF
           cd mesa
           meson setup build --cross-file ../android.txt \
-            -Dbuildtype=release \
-            -Dplatforms=android \
-            -Dplatform-sdk-version=29 \
-            -Dandroid-stub=true \
+            -Dbuildtype=release -Dstrip=true \
+            -Dplatforms=android -Dplatform-sdk-version=$API -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
-            -Dgallium-drivers= \
-            -Dvulkan-drivers=freedreno \
-            -Dfreedreno-kmds=kgsl
-          ninja -C build
+            -Dzstd=disabled \
+            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
+            -Degl=disabled -Dgbm=disabled -Dglx=disabled \
+            -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+            || {
+              echo "=========== ERRO NO MESON SETUP (ultimas linhas) ==========="
+              tail -n 60 build/meson-logs/meson-log.txt
+              exit 1
+            }
+          set -o pipefail
+          ninja -k 0 -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tee ninja.log || {
+            echo "=========== RESUMO DOS ERROS ==========="
+            grep -E "error:|FAILED:|undefined symbol|cannot find" ninja.log | cut -c1-250 | sort -u | head -40
+            exit 1
+          }
 
       - name: Empacotar
         run: |
@@ -54,16 +98,18 @@ jobs:
           mkdir pacote
           cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pacote/vulkan.ad06XX.so
           patchelf --set-soname vulkan.ad06XX.so pacote/vulkan.ad06XX.so
+          echo "=== bibliotecas exigidas ==="
+          readelf -d pacote/vulkan.ad06XX.so | grep -E "NEEDED|SONAME|RUNPATH"
           cat > pacote/meta.json <<EOF
           {
             "schemaVersion": 1,
-            "name": "Turnip v4 A650 (Mesa 26.3.1)",
-            "description": "Mesa 26.3.1 sem patches extras",
+            "name": "Turnip v4 A650 (Mesa ${MESA_VER})",
+            "description": "Mesa ${MESA_VER} sem patches extras",
             "author": "mesa",
             "packageVersion": "4",
             "vendor": "Mesa",
-            "driverVersion": "26.3.1",
-            "minApi": 29,
+            "driverVersion": "${MESA_VER}",
+            "minApi": ${API},
             "libraryName": "vulkan.ad06XX.so"
           }
           EOF
