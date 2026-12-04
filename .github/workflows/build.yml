@@ -1,9 +1,10 @@
-name: Build Turnip A6xx(23.3.0beta)
+name: Build Turnip A650(gta5)
 on:
   workflow_dispatch:
     inputs:
-      mesa_ref: { description: "Tag do Mesa", default: "mesa-23.3.0" }
-      opt:      { description: "Otimizacao (-O2 ou -Os)", default: "-O2" }
+      mesa_ref:  { description: "Tag do Mesa", default: "mesa-23.3.0" }
+      only_a650: { description: "Deixar so a Adreno 650 na tabela", type: boolean, default: true }
+      lto:       { description: "LTO (mais rapido, mais risco de erro no build)", type: boolean, default: false }
 
 jobs:
   build:
@@ -22,10 +23,12 @@ jobs:
       - name: Baixar Mesa
         run: git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git mesa
 
-      - name: Debloat (so linha A6xx)
+      - name: Debloat (linha A6xx ou so A650)
+        env:
+          ONLY650: ${{ inputs.only_a650 }}
         run: |
           cat > debloat.py <<'PY'
-          import re, sys, pathlib
+          import os, re, sys, pathlib
 
           def split_calls(text, name="add_gpus("):
               i = 0
@@ -54,24 +57,28 @@ jobs:
                   yield m.start(), j + 1
                   i = j + 1
 
+          only650 = os.environ.get("ONLY650", "true") == "true"
           f = pathlib.Path("mesa/src/freedreno/common/freedreno_devices.py")
           text = f.read_text()
           out, last, removed, kept = [], 0, 0, 0
           for s, e in split_calls(text):
               block = text[s:e]
               out.append(text[last:s])
-              if "CHIP.A6XX" in block:
+              keep = "CHIP.A6XX" in block
+              if keep and only650:
+                  keep = re.search(r"FD650|0x0605|\b650\b", block) is not None
+              if keep:
                   out.append(block); kept += 1
               else:
                   removed += 1
               last = e
           out.append(text[last:])
           new = "".join(out)
-          print(f"[debloat] removidos: {removed} | A6xx mantidos: {kept}")
+          print(f"[debloat] only650={only650} removidos: {removed} | mantidos: {kept}")
           if kept == 0:
-              sys.exit("ERRO: nenhum bloco A6xx encontrado. Abortando.")
-          if "610" not in new:
-              sys.exit("ERRO: Adreno 610 sumiu da tabela. Abortando.")
+              sys.exit("ERRO: nenhum bloco mantido (formato do arquivo mudou?). Abortando.")
+          if "650" not in new:
+              sys.exit("ERRO: Adreno 650 sumiu da tabela. Abortando.")
           f.write_text(new)
           PY
           python3 debloat.py
@@ -79,10 +86,11 @@ jobs:
       - name: Compilar
         env:
           NDK: ${{ steps.ndk.outputs.ndk-path }}
-          OPT: ${{ inputs.opt }}
+          LTO: ${{ inputs.lto }}
         run: |
           API=30
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CPU="-O3 -march=armv8.2-a+dotprod+fp16 -mtune=cortex-a77 -ffunction-sections -fdata-sections -fno-plt"
           cat > cross.txt <<X
           [binaries]
           ar = '$TC/llvm-ar'
@@ -100,15 +108,14 @@ jobs:
           X
           cd mesa
           meson setup ../build --cross-file ../cross.txt \
-            -Dbuildtype=release -Db_lto=false -Dstrip=false \
+            -Dbuildtype=release -Db_ndebug=true -Db_lto=$LTO -Db_lto_mode=thin -Dstrip=false \
             -Dplatforms=android -Dplatform-sdk-version=$API -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
             -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dvulkan-beta=true \
             -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false \
             -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
             -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dxlib-lease=disabled \
-            -Dc_args="$OPT -ffunction-sections -fdata-sections" \
-            -Dcpp_args="$OPT -ffunction-sections -fdata-sections" \
+            -Dc_args="$CPU" -Dcpp_args="$CPU" \
             -Dc_link_args="-Wl,--gc-sections" -Dcpp_link_args="-Wl,--gc-sections"
           ninja -C ../build src/freedreno/vulkan/libvulkan_freedreno.so
 
@@ -118,26 +125,29 @@ jobs:
         run: |
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
           mkdir pkg
-          cp build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/vulkan.ad07XX.so
-          patchelf --set-soname vulkan.ad07XX.so pkg/vulkan.ad07XX.so
-          "$TC/llvm-strip" --strip-unneeded pkg/vulkan.ad07XX.so
+          cp build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/vulkan.adreno.so
+          patchelf --set-soname vulkan.adreno.so pkg/vulkan.adreno.so
+          cp pkg/vulkan.adreno.so unstripped.so
+          "$TC/llvm-strip" --strip-unneeded pkg/vulkan.adreno.so
           cat > pkg/meta.json <<'J'
           {
             "schemaVersion": 1,
-            "name": "Turnip A6xx Debloat 23.3.0",
-            "description": "Mesa 23.3.0 base (R9), somente linha Adreno 6xx, build enxuto.",
+            "name": "Turnip A650 GTA5 23.3.0",
+            "description": "Mesa 23.3.0, otimizado para Adreno 650 (O3, armv8.2 dotprod).",
             "author": "custom",
             "packageVersion": "1",
             "vendor": "Mesa",
             "driverVersion": "1.3.269",
             "minApi": 30,
-            "libraryName": "vulkan.ad07XX.so"
+            "libraryName": "vulkan.adreno.so"
           }
           J
-          cd pkg && zip -9 ../turnip-a6xx-debloat.zip meta.json vulkan.ad07XX.so
+          cd pkg && zip -9 ../turnip-a650.zip meta.json vulkan.adreno.so
           ls -la ..
 
       - uses: actions/upload-artifact@v4
         with:
-          name: turnip-a6xx
-          path: turnip-a6xx-debloat.zip
+          name: turnip-a650
+          path: |
+            turnip-a650.zip
+            unstripped.so
