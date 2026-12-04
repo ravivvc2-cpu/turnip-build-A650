@@ -1,122 +1,143 @@
-name: Turnip v4 A650 beta
-
+name: Build Turnip A6xx(23.3.0beta)
 on:
   workflow_dispatch:
     inputs:
-      mesa_ref:
-        description: "Versao do Mesa (tag). Se a 26.3.1 falhar, tente mesa-26.0.8 que ja compilou antes"
-        default: "mesa-26.3.1"
+      mesa_ref: { description: "Tag do Mesa", default: "mesa-23.3.0" }
+      opt:      { description: "Otimizacao (-O2 ou -Os)", default: "-O2" }
 
 jobs:
   build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      MESA_REF: ${{ inputs.mesa_ref }}
-      API: "29"
+    runs-on: ubuntu-22.04
     steps:
-      - name: Instalar ferramentas
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with: { ndk-version: r26d }
+
+      - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build patchelf flex bison zip glslang-tools pkg-config \
-            python3-mako python3-yaml python3-ply libexpat1-dev zlib1g-dev spirv-tools
-          pip install --break-system-packages --upgrade meson mako pyyaml packaging ply
-          meson --version
-
-      - name: Instalar NDK r27c (o mesmo que ja funcionou)
-        id: ndk
-        uses: nttld/setup-ndk@v1
-        with:
-          ndk-version: r27c
+          sudo apt-get install -y ninja-build glslang-tools bison flex patchelf zip pkg-config
+          pip install "meson>=1.1" mako pyyaml packaging
 
       - name: Baixar Mesa
-        run: |
-          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
-          echo "MESA_VER=$(cat mesa/VERSION)" >> $GITHUB_ENV
+        run: git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git mesa
 
-      - name: Compilar expat para Android (faltava, o Mesa exige)
+      - name: Debloat (so linha A6xx)
         run: |
-          set -e
-          NDK="${{ steps.ndk.outputs.ndk-path }}"
-          git clone --depth 1 --branch R_2_6_4 https://github.com/libexpat/libexpat.git expat-src
-          cmake -S expat-src/expat -B expat-build -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DEXPAT_SHARED_LIBS=OFF -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_EXAMPLES=OFF \
-            -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_DOCS=OFF \
-            -DCMAKE_INSTALL_PREFIX="$HOME/deps"
-          cmake --build expat-build
-          cmake --install expat-build
-          ls "$HOME/deps/lib/pkgconfig"
+          cat > debloat.py <<'PY'
+          import re, sys, pathlib
 
-      - name: Compilar para Android 10+
+          def split_calls(text, name="add_gpus("):
+              i = 0
+              pat = re.compile(r"^" + re.escape(name), re.M)
+              while True:
+                  m = pat.search(text, i)
+                  if not m:
+                      return
+                  depth, j, in_str = 0, m.end() - 1, None
+                  while j < len(text):
+                      c = text[j]
+                      if in_str:
+                          if c == in_str and text[j-1] != "\\":
+                              in_str = None
+                      elif c in "\"'":
+                          in_str = c
+                      elif c == "#":
+                          j = text.index("\n", j)
+                      elif c == "(":
+                          depth += 1
+                      elif c == ")":
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      j += 1
+                  yield m.start(), j + 1
+                  i = j + 1
+
+          f = pathlib.Path("mesa/src/freedreno/common/freedreno_devices.py")
+          text = f.read_text()
+          out, last, removed, kept = [], 0, 0, 0
+          for s, e in split_calls(text):
+              block = text[s:e]
+              out.append(text[last:s])
+              if "CHIP.A6XX" in block:
+                  out.append(block); kept += 1
+              else:
+                  removed += 1
+              last = e
+          out.append(text[last:])
+          new = "".join(out)
+          print(f"[debloat] removidos: {removed} | A6xx mantidos: {kept}")
+          if kept == 0:
+              sys.exit("ERRO: nenhum bloco A6xx encontrado. Abortando.")
+          if "610" not in new:
+              sys.exit("ERRO: Adreno 610 sumiu da tabela. Abortando.")
+          f.write_text(new)
+          PY
+          python3 debloat.py
+
+      - name: Compilar
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+          OPT: ${{ inputs.opt }}
         run: |
-          set -e
-          BIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          PCDIR="$HOME/deps/lib/pkgconfig"
-          cat > android.txt <<EOF
+          API=30
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cat > cross.txt <<X
           [binaries]
-          ar = '$BIN/llvm-ar'
-          c = ['$BIN/aarch64-linux-android${API}-clang']
-          cpp = ['$BIN/aarch64-linux-android${API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++', '-Wno-c++11-narrowing', '-Wno-array-bounds', '-Wno-c99-designator', '-Wno-vla-cxx-extension']
+          ar = '$TC/llvm-ar'
+          c = ['$TC/aarch64-linux-android${API}-clang']
+          cpp = ['$TC/aarch64-linux-android${API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
           c_ld = 'lld'
           cpp_ld = 'lld'
-          strip = '$BIN/llvm-strip'
-          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PCDIR', '/usr/bin/pkg-config']
-
+          strip = '$TC/llvm-strip'
+          pkg-config = ['/bin/false']
           [host_machine]
           system = 'android'
           cpu_family = 'aarch64'
           cpu = 'armv8'
           endian = 'little'
-          EOF
+          X
           cd mesa
-          meson setup build --cross-file ../android.txt \
-            -Dbuildtype=release -Dstrip=true \
+          meson setup ../build --cross-file ../cross.txt \
+            -Dbuildtype=release -Db_lto=false -Dstrip=false \
             -Dplatforms=android -Dplatform-sdk-version=$API -Dandroid-stub=true \
             -Dandroid-libbacktrace=disabled \
-            -Dzstd=disabled \
-            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl \
-            -Degl=disabled -Dgbm=disabled -Dglx=disabled \
-            -Dllvm=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
-            || {
-              echo "=========== ERRO NO MESON SETUP (ultimas linhas) ==========="
-              tail -n 60 build/meson-logs/meson-log.txt
-              exit 1
-            }
-          set -o pipefail
-          ninja -k 0 -C build src/freedreno/vulkan/libvulkan_freedreno.so 2>&1 | tee ninja.log || {
-            echo "=========== RESUMO DOS ERROS ==========="
-            grep -E "error:|FAILED:|undefined symbol|cannot find" ninja.log | cut -c1-250 | sort -u | head -40
-            exit 1
-          }
+            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dvulkan-beta=true \
+            -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false \
+            -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
+            -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dxlib-lease=disabled \
+            -Dc_args="$OPT -ffunction-sections -fdata-sections" \
+            -Dcpp_args="$OPT -ffunction-sections -fdata-sections" \
+            -Dc_link_args="-Wl,--gc-sections" -Dcpp_link_args="-Wl,--gc-sections"
+          ninja -C ../build src/freedreno/vulkan/libvulkan_freedreno.so
 
       - name: Empacotar
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
         run: |
-          set -e
-          mkdir pacote
-          cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pacote/vulkan.ad06XX.so
-          patchelf --set-soname vulkan.ad06XX.so pacote/vulkan.ad06XX.so
-          echo "=== bibliotecas exigidas ==="
-          readelf -d pacote/vulkan.ad06XX.so | grep -E "NEEDED|SONAME|RUNPATH"
-          cat > pacote/meta.json <<EOF
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir pkg
+          cp build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/vulkan.ad07XX.so
+          patchelf --set-soname vulkan.ad07XX.so pkg/vulkan.ad07XX.so
+          "$TC/llvm-strip" --strip-unneeded pkg/vulkan.ad07XX.so
+          cat > pkg/meta.json <<'J'
           {
             "schemaVersion": 1,
-            "name": "Turnip v4 A650 (Mesa ${MESA_VER})",
-            "description": "Mesa ${MESA_VER} sem patches extras",
-            "author": "mesa",
-            "packageVersion": "4",
+            "name": "Turnip A6xx Debloat 23.3.0",
+            "description": "Mesa 23.3.0 base (R9), somente linha Adreno 6xx, build enxuto.",
+            "author": "custom",
+            "packageVersion": "1",
             "vendor": "Mesa",
-            "driverVersion": "${MESA_VER}",
-            "minApi": ${API},
-            "libraryName": "vulkan.ad06XX.so"
+            "driverVersion": "1.3.269",
+            "minApi": 30,
+            "libraryName": "vulkan.ad07XX.so"
           }
-          EOF
-          cd pacote && zip -9 ../turnip-v4-a650.zip vulkan.ad06XX.so meta.json
+          J
+          cd pkg && zip -9 ../turnip-a6xx-debloat.zip meta.json vulkan.ad07XX.so
+          ls -la ..
 
-      - name: Disponibilizar download
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: turnip-v4-a650
-          path: turnip-v4-a650.zip
+          name: turnip-a6xx
+          path: turnip-a6xx-debloat.zip
