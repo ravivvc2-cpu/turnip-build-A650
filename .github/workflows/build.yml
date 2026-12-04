@@ -1,34 +1,40 @@
-name: Build Turnip A650(gta5)
+name: Build Turnip novo (Mesa 26 / A650)
 on:
   workflow_dispatch:
     inputs:
-      mesa_ref:  { description: "Tag do Mesa", default: "mesa-23.3.0" }
-      only_a650: { description: "Deixar so a Adreno 650 na tabela", type: boolean, default: true }
-      lto:       { description: "LTO (mais rapido, mais risco de erro no build)", type: boolean, default: false }
+      mesa_ref:   { description: "Tag do Mesa", default: "mesa-26.3.1" }
+      limitar:    { description: "Tabela de GPUs", type: choice, options: [a6xx, a650, nenhum], default: a6xx }
+      cpu_tuning: { description: "Ajuste para Snapdragon 865/870", type: boolean, default: true }
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: nttld/setup-ndk@v1
         id: ndk
-        with: { ndk-version: r26d }
+        with: { ndk-version: r29 }
 
       - name: Dependencias
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build glslang-tools bison flex patchelf zip pkg-config
-          pip install "meson>=1.1" mako pyyaml packaging
+          sudo apt-get install -y ninja-build glslang-tools bison flex patchelf zip pkg-config python3-pip python3-yaml python3-mako python3-ply
+          sudo apt-get install -y llvm-dev libclang-dev libclc-dev libllvmspirvlib-dev spirv-tools || true
+          sudo pip install --break-system-packages "meson>=1.4" mako pyyaml packaging ply
 
       - name: Baixar Mesa
         run: git clone --depth 1 --branch "${{ inputs.mesa_ref }}" https://gitlab.freedesktop.org/mesa/mesa.git mesa
 
-      - name: Debloat (linha A6xx ou so A650)
+      - name: Debloat da tabela de GPUs
         env:
-          ONLY650: ${{ inputs.only_a650 }}
+          LIMITAR: ${{ inputs.limitar }}
         run: |
           cat > debloat.py <<'PY'
           import os, re, sys, pathlib
+
+          mode = os.environ.get("LIMITAR", "a6xx")
+          if mode == "nenhum":
+              print("[debloat] desligado")
+              sys.exit(0)
 
           def split_calls(text, name="add_gpus("):
               i = 0
@@ -57,7 +63,6 @@ jobs:
                   yield m.start(), j + 1
                   i = j + 1
 
-          only650 = os.environ.get("ONLY650", "true") == "true"
           f = pathlib.Path("mesa/src/freedreno/common/freedreno_devices.py")
           text = f.read_text()
           out, last, removed, kept = [], 0, 0, 0
@@ -65,7 +70,7 @@ jobs:
               block = text[s:e]
               out.append(text[last:s])
               keep = "CHIP.A6XX" in block
-              if keep and only650:
+              if keep and mode == "a650":
                   keep = re.search(r"FD650|0x0605|\b650\b", block) is not None
               if keep:
                   out.append(block); kept += 1
@@ -74,9 +79,9 @@ jobs:
               last = e
           out.append(text[last:])
           new = "".join(out)
-          print(f"[debloat] only650={only650} removidos: {removed} | mantidos: {kept}")
+          print(f"[debloat] modo={mode} removidos: {removed} | mantidos: {kept}")
           if kept == 0:
-              sys.exit("ERRO: nenhum bloco mantido (formato do arquivo mudou?). Abortando.")
+              sys.exit("ERRO: formato do arquivo mudou. Rode de novo com limitar = nenhum.")
           if "650" not in new:
               sys.exit("ERRO: Adreno 650 sumiu da tabela. Abortando.")
           f.write_text(new)
@@ -86,68 +91,68 @@ jobs:
       - name: Compilar
         env:
           NDK: ${{ steps.ndk.outputs.ndk-path }}
-          LTO: ${{ inputs.lto }}
+          TUNING: ${{ inputs.cpu_tuning }}
         run: |
-          API=30
+          API=33
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CPU="-O3 -march=armv8.2-a+dotprod+fp16 -mtune=cortex-a77 -ffunction-sections -fdata-sections -fno-plt"
+          CF="-ffunction-sections -fdata-sections"
+          if [ "$TUNING" = "true" ]; then CF="$CF -march=armv8.2-a+dotprod+fp16 -mtune=cortex-a77"; fi
           cat > cross.txt <<X
           [binaries]
           ar = '$TC/llvm-ar'
           c = ['$TC/aarch64-linux-android${API}-clang']
-          cpp = ['$TC/aarch64-linux-android${API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '-static-libstdc++']
+          cpp = ['$TC/aarch64-linux-android${API}-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$TC/llvm-strip'
-          pkg-config = ['/bin/false']
           [host_machine]
           system = 'android'
           cpu_family = 'aarch64'
           cpu = 'armv8'
           endian = 'little'
           X
-          cd mesa
-          meson setup ../build --cross-file ../cross.txt \
-            -Dbuildtype=release -Db_ndebug=true -Db_lto=$LTO -Db_lto_mode=thin -Dstrip=false \
+          meson setup build mesa --cross-file cross.txt \
+            -Dbuildtype=release -Dstrip=false \
             -Dplatforms=android -Dplatform-sdk-version=$API -Dandroid-stub=true \
-            -Dandroid-libbacktrace=disabled \
-            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Dvulkan-beta=true \
-            -Degl=disabled -Dgbm=disabled -Dglx=disabled -Dopengl=false \
-            -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dvalgrind=disabled \
-            -Dlibunwind=disabled -Dlmsensors=disabled -Dzstd=disabled -Dxlib-lease=disabled \
-            -Dc_args="$CPU" -Dcpp_args="$CPU" \
+            -Dandroid-libbacktrace=disabled -Degl=disabled \
+            -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dvulkan-beta=true \
+            -Dfreedreno-kmds=kgsl -Dallow-fallback-for=libdrm -Dvideo-codecs= \
+            -Dc_args="$CF" -Dcpp_args="$CF" \
             -Dc_link_args="-Wl,--gc-sections" -Dcpp_link_args="-Wl,--gc-sections"
-          ninja -C ../build src/freedreno/vulkan/libvulkan_freedreno.so
+          meson compile -C build
 
       - name: Empacotar
         env:
           NDK: ${{ steps.ndk.outputs.ndk-path }}
+          MESA_REF: ${{ inputs.mesa_ref }}
         run: |
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SO=$(find build -name libvulkan_freedreno.so | head -1)
+          echo "Driver: $SO"
           mkdir pkg
-          cp build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/vulkan.adreno.so
+          cp "$SO" pkg/vulkan.adreno.so
           patchelf --set-soname vulkan.adreno.so pkg/vulkan.adreno.so
           cp pkg/vulkan.adreno.so unstripped.so
           "$TC/llvm-strip" --strip-unneeded pkg/vulkan.adreno.so
-          cat > pkg/meta.json <<'J'
+          cat > pkg/meta.json <<J
           {
             "schemaVersion": 1,
-            "name": "Turnip A650 GTA5 23.3.0",
-            "description": "Mesa 23.3.0, otimizado para Adreno 650 (O3, armv8.2 dotprod).",
+            "name": "Turnip A650 ${MESA_REF#mesa-}",
+            "description": "Mesa ${MESA_REF#mesa-}, KGSL, ajustado para Snapdragon 865/870.",
             "author": "custom",
             "packageVersion": "1",
             "vendor": "Mesa",
-            "driverVersion": "1.3.269",
+            "driverVersion": "Vulkan 1.4",
             "minApi": 30,
             "libraryName": "vulkan.adreno.so"
           }
           J
-          cd pkg && zip -9 ../turnip-a650.zip meta.json vulkan.adreno.so
+          cd pkg && zip -9 ../turnip-a650-novo.zip meta.json vulkan.adreno.so
           ls -la ..
 
       - uses: actions/upload-artifact@v4
         with:
-          name: turnip-a650
+          name: turnip-a650-novo
           path: |
-            turnip-a650.zip
+            turnip-a650-novo.zip
             unstripped.so
