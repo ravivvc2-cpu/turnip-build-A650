@@ -1,0 +1,59 @@
+# APK 4 GB: pega o APK oficial 0.6.0 do gtav-recomp (GPL-3.0, andrewnakas), troca so a parte Java
+# (ajustes para celulares com ~4 GB) e assina. Nenhum arquivo do jogo entra aqui.
+name: Compilar APK 4GB
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - name: Baixar codigo e APK oficial
+        run: |
+          git clone --depth 1 --branch v0.6.0-linux https://github.com/andrewnakas/gtav-recomp src
+          git init -q sdl && cd sdl
+          git fetch -q --depth 1 https://github.com/libsdl-org/SDL 8bf3b7215ad9fc3deb583c6a3a37c6c67f2e24e4
+          git checkout -q FETCH_HEAD && cd ..
+          curl -fsSL -o oficial.apk https://github.com/andrewnakas/gtav-recomp/releases/download/v0.6.0-linux/GTAV.apk
+          echo "4ad1217592f56ce0c75e181c0c40d241c7fc82fafead2568c014f53c04fdd5f2  oficial.apk" | sha256sum -c
+      - name: Aplicar ajustes para 4 GB
+        run: |
+          python3 - <<'PY'
+          p = 'src/tools/android/app/java/com/gtavrecomp/app/GameActivity.java'
+          s = open(p).read()
+          old = 'for (String a : RELEASE_ARGS) args.add(a);\n'
+          new = old + '''
+          android.app.ActivityManager.MemoryInfo mem = new android.app.ActivityManager.MemoryInfo();
+          ((android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mem);
+          if (mem.totalMem < 4608L << 20) {
+              args.add("--gtav_native_texture_budget_mb=192");
+              args.add("--gtav_native_buffer_budget_mb=64");
+              args.add("--gtav_native_render_scale=0.5");
+              args.add("--gtav_native_max_anisotropy=1");
+              args.add("--gtav_native_texture_min_lod=1");
+              args.add("--gtav_fps_limit=30");
+          }
+          '''
+          assert s.count(old) == 1
+          open(p, 'w').write(s.replace(old, new))
+          PY
+      - name: Compilar e assinar
+        run: |
+          BT=$ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)
+          JAR=$ANDROID_HOME/platforms/$(ls $ANDROID_HOME/platforms | grep -E '^android-[0-9]+$' | sort -V | tail -1)/android.jar
+          mkdir classes dex
+          javac --release 17 -nowarn -classpath "$JAR" -d classes \
+            $(find sdl/android-project/app/src/main/java src/tools/android/app/java -name '*.java')
+          $BT/d8 --release --min-api 30 --lib "$JAR" --output dex $(find classes -name '*.class')
+          cp oficial.apk novo.apk
+          zip -q -d novo.apk classes.dex
+          (cd dex && zip -q -X ../novo.apk classes.dex)
+          $BT/zipalign -f -P 16 4 novo.apk alinhado.apk
+          keytool -genkeypair -keystore chave.jks -storepass android -keypass android -alias k \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Teste" >/dev/null
+          $BT/apksigner sign --ks chave.jks --ks-pass pass:android --out GTAV-4GB.apk alinhado.apk
+          $BT/apksigner verify GTAV-4GB.apk
+          sha256sum GTAV-4GB.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: GTAV-4GB, path: GTAV-4GB.apk }
+        
