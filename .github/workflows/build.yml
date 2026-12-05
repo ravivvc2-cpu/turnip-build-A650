@@ -16,7 +16,7 @@ on:
         default: "TurnipA650"
       versao:
         description: "Versao (o X de Nome.X)"
-        default: "1"
+        default: "2"
       mesa_tag:
         description: "Tag do Mesa"
         default: "mesa-26.3.1"
@@ -38,6 +38,10 @@ on:
         description: "Ajuste de CPU para SD865/870 (so roda em CPU Cortex-A77; nao use se for dar a outras Adrenos)"
         type: boolean
         default: false
+      cache_android:
+        description: "Liga o cache de shaders em disco no Android (ataca a lentidao de carregamento). false = base limpa"
+        type: boolean
+        default: true
       apply_patches:
         description: "Aplicar os arquivos de patches/"
         type: boolean
@@ -59,6 +63,7 @@ jobs:
       OPT: ${{ inputs.otimizacao }}
       TUNING: ${{ inputs.cpu_tuning }}
       APPLY_PATCHES: ${{ inputs.apply_patches }}
+      CACHE_ANDROID: ${{ inputs.cache_android }}
       API: ${{ inputs.android_api }}
 
     steps:
@@ -126,6 +131,59 @@ jobs:
             LIST="$LIST $(basename "$p")"
           done
           echo "PATCHES_APLICADOS=${LIST:-nenhum}" >> "$GITHUB_ENV"
+
+      - name: Ligar cache de shaders em disco no Android (patch)
+        if: env.CACHE_ANDROID == 'true'
+        run: |
+          F=mesa/src/freedreno/vulkan/tu_device.cc
+          grep -q "disk_cache_create(device->name, buf, 0)" "$F" || { echo "ERRO: tu_device.cc mudou (tag diferente?). Rode com cache_android = false."; exit 1; }
+          cat > cache_snippet.cc <<'CPP'
+
+          /* --- TurnipA650: liga o cache de shaders em disco no Android -------------- */
+          #include <stdlib.h>
+          #include <stdio.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          static bool
+          tu_android_pkg_cache_dir(char *out, size_t out_size)
+          {
+             char cmd[256];
+             FILE *f = fopen("/proc/self/cmdline", "r");
+             if (!f)
+                return false;
+             size_t n = fread(cmd, 1, sizeof(cmd) - 1, f);
+             fclose(f);
+             cmd[n] = 0;
+             /* processo = pacote, opcionalmente seguido de ":sufixo" */
+             char *colon = strchr(cmd, ':');
+             if (colon)
+                *colon = 0;
+             if (!strchr(cmd, '.'))
+                return false;
+             for (const char *p = cmd; *p; p++) {
+                if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                      (*p >= '0' && *p <= '9') || *p == '.' || *p == '_'))
+                   return false;
+             }
+             snprintf(out, out_size, "/data/data/%s/cache", cmd);
+             return access(out, W_OK) == 0;
+          }
+
+          __attribute__((constructor)) static void
+          tu_android_enable_disk_cache(void)
+          {
+             char dir[320];
+             /* so define se o launcher nao definiu nada (overwrite = 0) */
+             setenv("MESA_SHADER_CACHE_DISABLE", "false", 0);
+             if (getenv("MESA_SHADER_CACHE_DIR") == NULL &&
+                 tu_android_pkg_cache_dir(dir, sizeof(dir)))
+                setenv("MESA_SHADER_CACHE_DIR", dir, 0);
+          }
+          CPP
+          cat cache_snippet.cc "$F" > tu_device.new
+          mv tu_device.new "$F"
+          echo "patch de cache aplicado em $F"
 
       - name: Debloat da tabela de GPUs (opcional)
         if: env.LIMITAR != 'nenhum'
@@ -236,7 +294,7 @@ jobs:
           {
             "schemaVersion": 1,
             "name": "${PKGNAME}",
-            "description": "Mesa ${MESA_REF#mesa-}, KGSL, beta=${VULKAN_BETA}, tabela=${LIMITAR}",
+            "description": "Mesa ${MESA_REF#mesa-}, KGSL, beta=${VULKAN_BETA}, tabela=${LIMITAR}, cache=${CACHE_ANDROID}",
             "author": "custom",
             "packageVersion": "${VERSAO}",
             "vendor": "Mesa",
@@ -255,6 +313,7 @@ jobs:
           limitar: ${LIMITAR}
           otimizacao: ${OPT}
           cpu_tuning: ${TUNING}
+          cache_android: ${CACHE_ANDROID}
           patches: ${PATCHES_APLICADOS:-nenhum}
           I
           cp build-info.txt pkg/build-info.txt
